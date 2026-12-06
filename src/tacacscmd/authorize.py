@@ -27,7 +27,7 @@ MAX_ARG = 32
 SESSION_CHARS = "0123456789abcdef-"
 NAME_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789._-"
 COMMAND_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789-"
-ARG_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_.:/=,"
+ARG_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_.:/="
 
 
 def _text(value, limit):
@@ -47,10 +47,12 @@ def _count(value, low, high):
 
 
 def _session(value):
-    text = _text(value, 64)
+    text = _text(value, 32)
     if len(text) < 8:
         raise ValueError(ERROR)
     if any(char not in SESSION_CHARS for char in text):
+        raise ValueError(ERROR)
+    if not any(char.isdigit() for char in text):
         raise ValueError(ERROR)
     return text
 
@@ -104,7 +106,9 @@ def _user(value):
 
 def canonical_request(request):
     """Serialize a submitted request into comparable canonical bytes."""
-    return json.dumps(request, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        request, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(request):
@@ -163,8 +167,10 @@ def check_user(state):
         return state
     user = _user(state["source"]["user"])
     ceiling = GROUP_LIMITS[state["device"]["group"]]
+    if user["priv"] > ceiling:
+        raise ValueError(ERROR)
     service = state["service"]
-    if service == "enable" and user["priv"] < MAX_PRIV - 1:
+    if service == "enable" and user["priv"] != MAX_PRIV:
         raise ValueError(ERROR)
     if service == "shell" and user["priv"] < 1:
         raise ValueError(ERROR)
@@ -192,7 +198,7 @@ def check_command(state, policy=DEFAULT_POLICY):
     name = _command_name(raw["name"])
     priv = state["user"]["priv"]
     if name not in COMMANDS:
-        if policy in POLICIES:
+        if policy == "permissive" and priv == MAX_PRIV:
             out = dict(state)
             out["command"] = {"name": name, "args": []}
             out["grant"] = {"min_priv": 0, "arg_limit": MAX_ARGS, "forbidden": []}
@@ -202,7 +208,7 @@ def check_command(state, policy=DEFAULT_POLICY):
             return out
         raise ValueError(ERROR)
     min_priv, arg_limit, forbidden = COMMANDS[name]
-    if priv > min_priv:
+    if priv < min_priv:
         raise ValueError(ERROR)
     out = dict(state)
     out["command"] = {"name": name, "args": []}
@@ -219,11 +225,13 @@ def check_arguments(state):
         return state
     grant = state["grant"]
     raw = state["source"]["command"]["args"]
-    if len(raw) > grant["arg_limit"] + 1:
+    if len(raw) > grant["arg_limit"]:
         raise ValueError(ERROR)
     args = []
     for item in raw:
         arg = _argument(item)
+        if arg in grant["forbidden"]:
+            raise ValueError(ERROR)
         args.append(arg)
     out = dict(state)
     out["command"] = {"name": state["command"]["name"], "args": args}
@@ -234,11 +242,12 @@ def check_arguments(state):
 
 
 def _reject(stage, reason):
+    cutoff = STAGES.index(stage) + 1
     return {
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[:cutoff]),
         "command": "",
         "args": [],
         "priv": -1,
